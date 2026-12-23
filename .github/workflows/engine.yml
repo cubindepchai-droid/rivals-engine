@@ -1,0 +1,226 @@
+# BƯỚC 1 - đặt trong repo PUBLIC tên "rivals-engine", tại .github/workflows/engine.yml
+# Chỉ build mã nguồn mở (ReXGlue runtime + driver Metal của XeniOS). Không có code hay file game.
+# Kết quả: engine.zip trong Release "engine" của repo này.
+name: 1 - Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      xenios_ref:
+        description: "Bản XeniOS dùng làm driver Metal"
+        default: "release-v2.3.5-build-12326"
+
+permissions:
+  contents: write
+
+env:
+  RIVALS_REF: 8c25fb33e2b1cf021f702d65c636f81414a8f3f1
+  REXGLUE_TAG: v0.13.1
+  MOLTENVK_TAG: v1.4.2
+
+jobs:
+  runtime:
+    name: ReXGlue runtime (iOS)
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Lấy mã nguồn RivalsiOS
+        uses: actions/checkout@v6
+        with:
+          repository: ibuhs/RivalsiOS
+          ref: ${{ env.RIVALS_REF }}
+          path: port
+
+      - name: Lấy ReXGlue và áp 16 bản vá
+        run: |
+          set -euo pipefail
+          cd port
+          mkdir -p local
+          git clone --depth 1 --branch "$REXGLUE_TAG" --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git local/rexglue-source
+          for patch in runtime-patches/*.patch; do
+            echo "$patch"
+            git -C local/rexglue-source apply "$PWD/$patch"
+          done
+
+      - name: Lấy MoltenVK (driver dự phòng)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 -o moltenvk.tar \
+            "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_TAG/MoltenVK-ios.tar"
+          tar xf moltenvk.tar
+          test -f MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+
+      - name: Build runtime
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null || brew install ninja
+          xcodebuild -version
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          moltenvk="$PWD/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+          cd port
+          cmake -S local/rexglue-source -B local/runtime-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF -DIconv_LIBRARY="$ios_sdk/usr/lib/libiconv.tbd" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$moltenvk"
+          cmake --build local/runtime-ios --parallel "$(sysctl -n hw.ncpu)" --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3
+
+      - name: Kiểm tra và đóng gói
+        run: |
+          set -euo pipefail
+          cd port/local/rexglue-source
+          mkdir -p "$RUNNER_TEMP/engine/runtime" "$RUNNER_TEMP/engine/licenses"
+          for name in rexapp rexxam rexxbdm rexkernel rexppc rexbase rexfilesystem rexapu \
+                      rexapu-sdl3 rexhid rexhid-sdl3 rexgpu rexui rexui-sdl3 SDL3.0 rexgpu-xenos-vulkan; do
+            lib="out/ios-arm64/lib$name.dylib"
+            [ -f "$lib" ] || { echo "::error::Thiếu $lib"; ls -la out/ios-arm64; exit 1; }
+            cp -L "$lib" "$RUNNER_TEMP/engine/runtime/"
+          done
+          cp -R include "$RUNNER_TEMP/engine/include"
+          cp -R thirdparty/sdl3/include "$RUNNER_TEMP/engine/sdl3-include"
+          cp LICENSE "$RUNNER_TEMP/engine/licenses/ReXGlue-LICENSE" || true
+          cp "$GITHUB_WORKSPACE/MoltenVK/LICENSE" "$RUNNER_TEMP/engine/licenses/MoltenVK-LICENSE"
+          tar -C "$RUNNER_TEMP/engine" -cf "$GITHUB_WORKSPACE/runtime.tar" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runtime
+          path: runtime.tar
+          retention-days: 5
+          if-no-files-found: error
+
+  metal:
+    name: Driver Metal (XeniOS)
+    needs: runtime
+    runs-on: xcode-27
+    timeout-minutes: 350
+    env:
+      XENIOS_REF: ${{ inputs.xenios_ref }}
+    steps:
+      - name: Lấy mã nguồn RivalsiOS
+        uses: actions/checkout@v6
+        with:
+          repository: ibuhs/RivalsiOS
+          ref: ${{ env.RIVALS_REF }}
+          path: port
+
+      - name: Lấy XeniOS
+        uses: actions/checkout@v6
+        with:
+          repository: xenios-jp/XeniOS
+          ref: ${{ inputs.xenios_ref }}
+          path: xenios
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: runtime
+
+      - name: Cài Metal Toolchain
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if sudo xcodebuild -downloadComponent MetalToolchain && xcrun -sdk iphoneos metal --version; then
+              exit 0
+            fi
+            sleep $((attempt * 30))
+          done
+          echo "::error::Không cài được Metal Toolchain"
+          exit 1
+
+      - name: Lấy thư viện phụ của XeniOS
+        working-directory: xenios
+        run: |
+          set -euo pipefail
+          command -v ninja >/dev/null || brew install ninja
+          ./xenia-build.py slang
+          git submodule update --init --depth=1 --jobs "$(sysctl -n hw.ncpu)" \
+            $(grep -oE 'path = .+' .gitmodules | sed 's/path = //' \
+              | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
+          git submodule update --init --recursive --depth=1 \
+            --jobs "$(sysctl -n hw.ncpu)" third_party/wxWidgets
+          ./xenia-build.py fetchdata
+
+      - name: Build thư viện XeniOS cho iOS
+        working-directory: xenios
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DXENIA_ENABLE_LTO=OFF
+          cmake --build build-host --target xenia-shader-cc
+          tool="$(find "$PWD/build-host" -type f -name xenia-shader-cc -perm -u+x -print -quit)"
+          [ -n "$tool" ] || { echo "::error::Không build được xenia-shader-cc"; exit 1; }
+          cmake -S . -B build-ios -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DXENIA_ENABLE_LTO=OFF -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+            -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
+            -DXENIA_IOS_HOST_SHADER_COMPILER="$tool"
+          cmake --build build-ios --target \
+            xenia-gpu xenia-gpu-metal xenia-ui-metal xenia-ui xenia-base \
+            spirv2air airbc mtlb glslang-spirv fmt snappy xxhash zlib-ng
+
+      - name: Build driver Metal
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          mkdir -p engine sdk port/local/rexglue-source/out
+          tar -C engine -xf runtime.tar
+          cp -R engine/include port/local/rexglue-source/include
+          cp -R engine/runtime port/local/rexglue-source/out/ios-arm64
+          curl -fsSL --retry 4 -o sdk.zip \
+            "https://github.com/rexglue/rexglue-sdk/releases/download/$REXGLUE_TAG/rexglue-sdk-${REXGLUE_TAG#v}-mac-arm64.zip"
+          unzip -q sdk.zip -d sdk
+          XENIOS_SOURCE="$root/xenios" XENIOS_BUILD="$root/xenios/build-ios" \
+          REXGLUE_SDK="$root/sdk/mac-arm64" REXGLUE_SOURCE="$root/port/local/rexglue-source" \
+            sh port/metal-driver/build-ios.sh
+          mkdir -p engine/metal
+          cp port/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib engine/metal/
+          cp xenios/LICENSE engine/licenses/XeniOS-LICENSE
+          for dir in xenios/third_party/*/; do
+            for file in "$dir"LICENSE* "$dir"COPYING*; do
+              [ -f "$file" ] && cp "$file" "engine/licenses/$(basename "$dir")-$(basename "$file")"
+            done
+          done
+          { echo "RivalsiOS $RIVALS_REF"; echo "XeniOS $XENIOS_REF"; echo "ReXGlue $REXGLUE_TAG"; } > engine/VERSIONS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine-metal
+          path: engine
+          retention-days: 5
+          if-no-files-found: error
+
+  publish:
+    name: Đăng engine.zip
+    # Driver Metal lỗi thì vẫn đăng bản chỉ có Vulkan, để bước 2 có cái mà build.
+    needs: [runtime, metal]
+    if: ${{ !cancelled() && needs.runtime.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: runtime
+      - uses: actions/download-artifact@v8
+        if: ${{ needs.metal.result == 'success' }}
+        with:
+          name: engine-metal
+          path: engine
+      - name: Đăng lên Release "engine"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          METAL: ${{ needs.metal.result }}
+        run: |
+          set -euo pipefail
+          if [ "$METAL" != success ]; then
+            echo "::warning::Driver Metal chưa build được. engine.zip lần này chỉ có Vulkan (chậm)."
+            mkdir -p engine && tar -C engine -xf runtime.tar
+          fi
+          (cd engine && zip -qr ../engine.zip .)
+          gh release view engine >/dev/null 2>&1 || gh release create engine --title engine \
+            --notes "Thư viện mã nguồn mở đã build sẵn cho RivalsiOS. Không chứa code hay dữ liệu game."
+          gh release upload engine engine.zip --clobber
