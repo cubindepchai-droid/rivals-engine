@@ -21,7 +21,8 @@ env:
 jobs:
   runtime:
     name: ReXGlue runtime (iOS)
-    runs-on: macos-26
+    # Máy Intel: máy chip Apple của GitHub hay hết chỗ. Bước này chỉ cần Xcode để build cho iPhone.
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - name: Lấy mã nguồn RivalsiOS
