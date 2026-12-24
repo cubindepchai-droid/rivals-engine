@@ -9,6 +9,20 @@ on:
       xenios_ref:
         description: "Bản XeniOS dùng làm driver Metal"
         default: "release-v2.3.5-build-12326"
+      reuse_runtime:
+        description: "Dùng lại runtime trong engine.zip đã đăng (bỏ qua bước build runtime)"
+        type: boolean
+        default: false
+      runtime_runner:
+        description: "Máy build runtime"
+        type: choice
+        options: [macos-26-intel, macos-26, macos-15]
+        default: macos-26-intel
+      metal_runner:
+        description: "Máy build driver Metal"
+        type: choice
+        options: [macos-26-intel, xcode-27, macos-26]
+        default: macos-26-intel
 
 permissions:
   contents: write
@@ -21,8 +35,9 @@ env:
 jobs:
   runtime:
     name: ReXGlue runtime (iOS)
-    # Máy Intel: máy chip Apple của GitHub hay hết chỗ. Bước này chỉ cần Xcode để build cho iPhone.
-    runs-on: macos-26-intel
+    if: ${{ !inputs.reuse_runtime }}
+    # Mặc định máy Intel: máy chip Apple của GitHub hay hết chỗ. Bước này chỉ cần Xcode để build cho iPhone.
+    runs-on: ${{ inputs.runtime_runner || 'macos-26-intel' }}
     timeout-minutes: 120
     steps:
       - name: Lấy mã nguồn RivalsiOS
@@ -98,8 +113,9 @@ jobs:
   metal:
     name: Driver Metal (XeniOS)
     needs: runtime
-    # Máy Intel (Xcode 26): các thư viện đồ họa cần ở đây không dùng API của iOS 27.
-    runs-on: macos-26-intel
+    if: ${{ !cancelled() && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped') }}
+    # Mặc định máy Intel (Xcode 26): các thư viện đồ họa cần ở đây không dùng API của iOS 27.
+    runs-on: ${{ inputs.metal_runner || 'macos-26-intel' }}
     timeout-minutes: 350
     env:
       XENIOS_REF: ${{ inputs.xenios_ref }}
@@ -120,8 +136,26 @@ jobs:
           fetch-depth: 0
 
       - uses: actions/download-artifact@v8
+        if: ${{ needs.runtime.result == 'success' }}
         with:
           name: runtime
+
+      - name: Lấy runtime từ engine.zip đã đăng
+        if: ${{ needs.runtime.result != 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download engine --pattern engine.zip --dir "$RUNNER_TEMP" \
+            || { echo "::error::Chưa có engine.zip trong Release 'engine'. Chạy lại với reuse_runtime tắt."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/rt"
+          unzip -q "$RUNNER_TEMP/engine.zip" -d "$RUNNER_TEMP/rt"
+          rm -rf "$RUNNER_TEMP/rt/metal" "$RUNNER_TEMP/rt/VERSIONS.txt"
+          for d in runtime include sdl3-include licenses; do
+            test -d "$RUNNER_TEMP/rt/$d" || { echo "::error::engine.zip thiếu thư mục $d"; exit 1; }
+          done
+          tar -C "$RUNNER_TEMP/rt" -cf runtime.tar .
 
       - name: Cài Metal Toolchain
         run: |
@@ -200,10 +234,11 @@ jobs:
     name: Đăng engine.zip
     # Driver Metal lỗi thì vẫn đăng bản chỉ có Vulkan, để bước 2 có cái mà build.
     needs: [runtime, metal]
-    if: ${{ !cancelled() && needs.runtime.result == 'success' }}
+    if: ${{ !cancelled() && (needs.runtime.result == 'success' || needs.metal.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
+        if: ${{ needs.runtime.result == 'success' }}
         with:
           name: runtime
       - uses: actions/download-artifact@v8
