@@ -21,7 +21,7 @@ on:
       metal_runner:
         description: "Máy build driver Metal"
         type: choice
-        options: [macos-26-intel, xcode-27, macos-26]
+        options: [macos-26-intel, macos-15, xcode-27, macos-26]
         default: macos-26-intel
 
 permissions:
@@ -40,6 +40,17 @@ jobs:
     runs-on: ${{ inputs.runtime_runner || 'macos-26-intel' }}
     timeout-minutes: 120
     steps:
+      - name: Chọn Xcode 26
+        run: |
+          set -euo pipefail
+          major=$(xcodebuild -version | awk 'NR==1 {split($2, v, "."); print v[1]}')
+          if [ "$major" -lt 26 ]; then
+            xcode=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1)
+            [ -n "$xcode" ] || { echo "::error::Máy này không có Xcode 26"; exit 1; }
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          xcodebuild -version
+
       - name: Lấy mã nguồn RivalsiOS
         uses: actions/checkout@v6
         with:
@@ -120,6 +131,17 @@ jobs:
     env:
       XENIOS_REF: ${{ inputs.xenios_ref }}
     steps:
+      - name: Chọn Xcode 26
+        run: |
+          set -euo pipefail
+          major=$(xcodebuild -version | awk 'NR==1 {split($2, v, "."); print v[1]}')
+          if [ "$major" -lt 26 ]; then
+            xcode=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1)
+            [ -n "$xcode" ] || { echo "::error::Máy này không có Xcode 26"; exit 1; }
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          xcodebuild -version
+
       - name: Lấy mã nguồn RivalsiOS
         uses: actions/checkout@v6
         with:
