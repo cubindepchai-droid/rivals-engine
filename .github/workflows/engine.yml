@@ -98,7 +98,8 @@ jobs:
   metal:
     name: Driver Metal (XeniOS)
     needs: runtime
-    runs-on: xcode-27
+    # Máy Intel (Xcode 26): các thư viện đồ họa cần ở đây không dùng API của iOS 27.
+    runs-on: macos-26-intel
     timeout-minutes: 350
     env:
       XENIOS_REF: ${{ inputs.xenios_ref }}
