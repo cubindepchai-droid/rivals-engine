@@ -181,12 +181,34 @@ jobs:
 
       - name: Cài Metal Toolchain
         run: |
-          for attempt in 1 2 3 4 5; do
-            if sudo xcodebuild -downloadComponent MetalToolchain && xcrun -sdk iphoneos metal --version; then
-              exit 0
+          # Xcode 26 hay tải xong mà không nhận Metal Toolchain: tải kèm -exportPath rồi -importComponent.
+          ok() { xcrun -sdk iphoneos metal --version && xcrun -sdk iphoneos -f metallib; }
+          xcodebuild -version
+          ok && exit 0
+          xcode_build=$(xcodebuild -version | awk '/Build version/ {print $3}')
+          for attempt in 1 2 3; do
+            export_dir="$RUNNER_TEMP/metal-$attempt"
+            rm -rf "$export_dir" && mkdir -p "$export_dir"
+            sudo xcodebuild -deleteComponent MetalToolchain || true
+            if sudo xcodebuild -downloadComponent MetalToolchain -exportPath "$export_dir"; then
+              bundle=$(ls -d "$export_dir"/MetalToolchain-*.exportedBundle 2>/dev/null | head -1)
+              if [ -n "$bundle" ]; then
+                sudo xcodebuild -importComponent MetalToolchain -importPath "$bundle" || true
+                ok && exit 0
+                # Bản toolchain khác số build của Xcode: sửa số build trong bundle rồi nạp lại.
+                tc_build=$(basename "$bundle" .exportedBundle); tc_build=${tc_build#MetalToolchain-}
+                if [ -n "$xcode_build" ] && [ "$tc_build" != "$xcode_build" ]; then
+                  echo "Toolchain $tc_build, Xcode $xcode_build"
+                  sudo sed -i '' -e "s/$tc_build/$xcode_build/g" "$bundle/ExportMetadata.plist"
+                  sudo xcodebuild -importComponent MetalToolchain -importPath "$bundle" || true
+                  ok && exit 0
+                fi
+              fi
             fi
-            sleep $((attempt * 30))
+            sleep $((attempt * 20))
           done
+          xcodebuild -showComponent MetalToolchain || true
+          xcrun -f metal || true
           echo "::error::Không cài được Metal Toolchain"
           exit 1
 
