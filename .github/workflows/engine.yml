@@ -236,10 +236,12 @@ jobs:
           cmake --build build-host --target xenia-shader-cc
           tool="$(find "$PWD/build-host" -type f -name xenia-shader-cc -perm -u+x -print -quit)"
           [ -n "$tool" ] || { echo "::error::Không build được xenia-shader-cc"; exit 1; }
+          # XeniOS 2.4 bật ghi trace GPU trong Release trên iOS (cho GPU Lab); script của RivalsiOS
+          # không biên dịch trace_writer.cc, nên tắt như mặc định của 2.3.5 (trace bị bỏ khỏi bản Release).
           cmake -S . -B build-ios -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-            -DXENIA_ENABLE_LTO=OFF -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+            -DXENIA_ENABLE_LTO=OFF -DXENIA_BUILD_IOS_TRACE_APP=OFF -DXENIA_ENABLE_GPU_TRACE=OFF \
             -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
             -DXENIA_IOS_HOST_SHADER_COMPILER="$tool"
           cmake --build build-ios --target \
