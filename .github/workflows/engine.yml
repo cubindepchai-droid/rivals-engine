@@ -23,6 +23,9 @@ on:
         type: choice
         options: [macos-26-intel, macos-15, xcode-27, macos-26]
         default: macos-26-intel
+      release_tag:
+        description: "Release để đăng engine.zip (giữ 'engine' cho bản chính; bản thử nghiệm dùng tên khác)"
+        default: "engine"
 
 permissions:
   contents: write
@@ -243,6 +246,31 @@ jobs:
             xenia-gpu xenia-gpu-metal xenia-ui-metal xenia-ui xenia-base \
             spirv2air airbc mtlb glslang-spirv fmt snappy xxhash zlib-ng
 
+      - name: Sửa tương thích driver cho XeniOS mới (chỉ khi cần)
+        run: |
+          set -euo pipefail
+          : > compat.txt
+          shim=port/metal-driver/shim/xenia/kernel/kernel_state.h
+          # XeniOS 2.4 hỏi title_id() thẳng từ KernelState. Shim của RivalsiOS chỉ có ở UserModule:
+          # thêm đúng dòng đó vào KernelState, cùng cách trả về (gpu_host()->TitleId()).
+          if grep -q 'kernel_state_->title_id()' xenios/src/xenia/gpu/metal/metal_command_processor.cc \
+             && ! grep -q 'title_id()' "$shim"; then
+            perl -0pi -e 's/(  bool is_title_open\(\) const \{ return gpu_host\(\)->IsTitleOpen\(\); \}\n)/$1  uint32_t title_id() const { return gpu_host()->TitleId(); }\n/' "$shim"
+            grep -q 'uint32_t title_id() const { return gpu_host()->TitleId(); }' "$shim" \
+              || { echo "::error::Không thêm được KernelState::title_id()"; exit 1; }
+            echo "KernelState::title_id()" >> compat.txt
+          fi
+          # XeniOS 2.4 cho xenia-ui-metal dùng thêm CoreText: thêm framework này khi link driver.
+          if grep -q CoreText xenios/src/xenia/ui/metal/CMakeLists.txt \
+             && ! grep -q CoreText port/metal-driver/build-ios.sh; then
+            perl -pi -e 's/(-framework CoreGraphics)$/$1 -framework CoreText/' port/metal-driver/build-ios.sh
+            grep -q 'framework CoreText' port/metal-driver/build-ios.sh \
+              || { echo "::error::Không thêm được CoreText"; exit 1; }
+            echo "link CoreText" >> compat.txt
+          fi
+          git -C port diff
+          echo "Sửa tương thích: $(paste -sd ',' compat.txt)"
+
       - name: Build driver Metal
         run: |
           set -euo pipefail
@@ -254,6 +282,11 @@ jobs:
           curl -fsSL --retry 4 -o sdk.zip \
             "https://github.com/rexglue/rexglue-sdk/releases/download/$REXGLUE_TAG/rexglue-sdk-${REXGLUE_TAG#v}-mac-arm64.zip"
           unzip -q sdk.zip -d sdk
+          # Biên dịch trước các file đồ họa của XeniOS với shim, in đủ lỗi; build-ios.sh dùng lại kết quả.
+          python3 port/metal-driver/recompile.py "$root/xenios/build-ios" "$root/port/metal-driver/shim" \
+            "$root/port/local/xenios-gpu/ios-objs" | tee recompile.log
+          grep -q ' 0 failed$' recompile.log \
+            || { echo "::error::Có file đồ họa XeniOS không biên dịch được với shim của RivalsiOS"; exit 1; }
           XENIOS_SOURCE="$root/xenios" XENIOS_BUILD="$root/xenios/build-ios" \
           REXGLUE_SDK="$root/sdk/mac-arm64" REXGLUE_SOURCE="$root/port/local/rexglue-source" \
             sh port/metal-driver/build-ios.sh
@@ -265,7 +298,8 @@ jobs:
               [ -f "$file" ] && cp "$file" "engine/licenses/$(basename "$dir")-$(basename "$file")"
             done
           done
-          { echo "RivalsiOS $RIVALS_REF"; echo "XeniOS $XENIOS_REF"; echo "ReXGlue $REXGLUE_TAG"; } > engine/VERSIONS.txt
+          { echo "RivalsiOS $RIVALS_REF"; echo "XeniOS $XENIOS_REF"; echo "ReXGlue $REXGLUE_TAG"
+            [ -s compat.txt ] && echo "Sửa tương thích: $(paste -sd ',' compat.txt)"; } > engine/VERSIONS.txt
 
       - uses: actions/upload-artifact@v7
         with:
@@ -290,11 +324,12 @@ jobs:
         with:
           name: engine-metal
           path: engine
-      - name: Đăng lên Release "engine"
+      - name: Đăng lên Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           METAL: ${{ needs.metal.result }}
+          TAG: ${{ inputs.release_tag || 'engine' }}
         run: |
           set -euo pipefail
           if [ "$METAL" != success ]; then
@@ -302,6 +337,6 @@ jobs:
             mkdir -p engine && tar -C engine -xf runtime.tar
           fi
           (cd engine && zip -qr ../engine.zip .)
-          gh release view engine >/dev/null 2>&1 || gh release create engine --title engine \
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" \
             --notes "Thư viện mã nguồn mở đã build sẵn cho RivalsiOS. Không chứa code hay dữ liệu game."
-          gh release upload engine engine.zip --clobber
+          gh release upload "$TAG" engine.zip --clobber
